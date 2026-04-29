@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite the paper below."
+title: "DLS-Cal: A Fairness Audit of the Duckworth–Lewis–Stern Method"
+authors:
+  - family-names: "Roy"
+    given-names: "Soumyadeep"
+    affiliation: "Department of Data Science, St. Xavier's College, Kolkata"
+    email: "roysam422002@gmail.com"
+date-released: "2026-04-29"
+license: MIT
+repository-code: "https://github.com/YOUR-USERNAME/dls-cal"
+url: "https://github.com/YOUR-USERNAME/dls-cal"
+keywords:
+  - "cricket analytics"
+  - "Duckworth-Lewis-Stern"
+  - "target revision"
+  - "fairness"
+  - "gender bias"
+  - "calibration"
+  - "interpretable machine learning"
+preferred-citation:
+  type: article
+  title: "A Fairness Audit of the Duckworth-Lewis-Stern Method: Format-Specific and Gender-Differential Bias, with an Interpretable Calibration Layer for Cricket Target Revision"
+  authors:
+    - family-names: "Roy"
+      given-names: "Soumyadeep"
+  year: 2026
+  notes: "See paper/dls_cal_paper.pdf in this repository"

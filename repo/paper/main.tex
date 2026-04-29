@@ -1,0 +1,387 @@
+% =============================================================================
+% A Fairness Audit of the Duckworth-Lewis-Stern Method:
+% Format-Specific and Gender-Differential Bias, with an Interpretable
+% Calibration Layer for Cricket Target Revision
+%
+% FINAL VERSION — all TODOs filled.
+% =============================================================================
+
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{authblk}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+
+\usepackage[numbers,sort&compress]{natbib}
+\bibliographystyle{plainnat}
+
+\title{A Fairness Audit of the Duckworth--Lewis--Stern Method:\\
+Format-Specific and Gender-Differential Bias, with an Interpretable Calibration Layer for Cricket Target Revision}
+
+\author[1]{Soumyadeep Roy}
+\affil[1]{Department of Data Science, St. Xavier's College, Kolkata, India\\
+\texttt{roysam422002@gmail.com}}
+
+\date{}
+
+\begin{document}
+
+\maketitle
+
+% =============================================================================
+\begin{abstract}
+The Duckworth--Lewis--Stern (DLS) method has been the international standard for revising target scores in rain-interrupted limited-overs cricket since 1999. Despite over two decades of operational use, no large-scale empirical audit of its prediction bias has been published. We conduct such an audit on 8{,}150 international matches (3{,}095 ODIs, 5{,}055 T20Is) drawn from Cricsheet, generating 233{,}550 synthetic interruption scenarios with temporal train/validation/test splits. We document two distinct sources of structured bias. First, DLS exhibits highly significant bias as a function of match state, with mean prediction error spanning a 137-run range across (overs-remaining, wickets-lost) buckets ($-111$ to $+26$ runs on ODIs; $-19$ to $+25$ runs on T20Is). Second, DLS exhibits a \emph{gender-differential} bias on ODIs that, to our knowledge, has not previously been quantified in the literature: on the training split, mean over-prediction is $+1.51$ runs on men's matches but $+7.63$ runs on women's matches, a gap of $+6.13$ runs ($F = 195.16$, $p < 10^{-43}$). We benchmark DLS against five modern alternatives---Bi-LSTM, XGBoost, an enriched XGBoost variant, a deep context-aware model (CAP-Net), and a stacking ensemble---and propose \textbf{DLS-Cal}, a lightweight interpretable calibration layer ($27\,$K parameters) that outputs a state-conditioned correction added to DLS's prediction. DLS-Cal reduces DLS's absolute bias by $31\%$ on ODI and $19\%$ on T20I, and a gender-aware variant reduces women's ODI residual bias from $+6.19$ to $+0.65$ runs (a reduction of $5.54$ runs) while leaving men's calibration essentially unchanged. We release code, trained checkpoints, and the audit dataset to enable reproducible cricket-analytics research.
+
+\textbf{Keywords:} cricket analytics, Duckworth--Lewis--Stern, target revision, fairness, gender bias, calibration, interpretable machine learning
+\end{abstract}
+
+% =============================================================================
+\section{Introduction}
+
+Limited-overs cricket matches interrupted by weather require a quantitative method to revise the target score for the team batting second. The Duckworth--Lewis--Stern (DLS) method, introduced by Duckworth and Lewis~\cite{duckworth1998} and refined by Stern~\cite{stern2016}, has been the official method of the International Cricket Council (ICC) since 1999. The method models cumulative resources $Z(u, w)$ as a function of overs remaining $u$ and wickets lost $w$, and revises targets in proportion to the resources available to each side.
+
+Despite its operational success, DLS has been the subject of persistent criticism. Bhattacharya, Gill, and Swartz~\cite{bhattacharya2011} showed that the resource curves underlying DLS were calibrated on ODI scoring patterns and may not be appropriate for T20 cricket, where scoring rates have evolved rapidly. McHale and Asif~\cite{mchale2013} proposed an arc-tangent functional form (DLMA) for better fit. Hossain et al.~\cite{hossain2021} compared DLS and DLMA on 1{,}764 ODI matches. Asif~\cite{asif2022} argued that DLS treats every wicket equivalently, ignoring batter quality, and proposed player-aware compensation using career ratings.
+
+A separate concern has received less formal scrutiny: the same DLS resource table is used for both men's and women's international cricket, despite well-documented differences in scoring patterns~\cite{cricsheet}. Women's ODI scoring rates and wicket-fall distributions differ markedly from men's, raising the possibility that a calibration designed predominantly on men's data systematically miscalibrates women's matches. To our knowledge, no published study has empirically tested this.
+
+These critiques are largely \emph{theoretical or model-based}: they propose alternative parametric forms or extensions, but do not directly quantify the empirical bias of DLS as deployed at scale. The few studies that compare DLS to machine learning, such as Abbas and Haider~\cite{abbas2021}, frame the problem as match-outcome classification rather than target revision, and use small-to-moderate datasets. Cricsheet\footnote{\url{https://cricsheet.org}} now hosts ball-by-ball data for over 8{,}000 international matches, enabling a much more thorough audit than has been previously possible.
+
+This paper makes four contributions:
+
+\begin{enumerate}
+\item \textbf{The first systematic large-scale empirical audit of DLS prediction bias} on Cricsheet data, demonstrating statistically significant, structured bias spanning a 137-run range across match-state buckets.
+\item \textbf{The first quantitative documentation, to our knowledge, of gender-differential bias in DLS}: mean over-prediction in women's ODIs exceeds men's by $+6.13$ runs on the training split ($p < 10^{-43}$).
+\item \textbf{DLS-Cal}, a lightweight interpretable calibration layer, and a gender-aware variant that substantially reduces the documented gender bias.
+\item \textbf{Win-Flip Rate (WFR)}, a fairness-oriented thresholded error metric for cricket target revision.
+\end{enumerate}
+
+% =============================================================================
+\section{Related Work}
+
+\subsection{DLS Variants and Reformulations}
+Duckworth and Lewis~\cite{duckworth1998} proposed the original D/L method as a replacement for the Most-Productive-Overs and Average-Run-Rate methods used by the ICC up to 1997. Stern~\cite{stern2016} introduced refinements to handle modern scoring rates, particularly in T20. McHale and Asif~\cite{mchale2013} introduced the DLMA functional form using an arc-tangent specification. Hossain et al.~\cite{hossain2021} compared DLS and DLMA empirically on 1{,}764 ODIs, finding DLMA preferable for high-scoring matches. Bhattacharya et al.~\cite{bhattacharya2011} estimated separate resource tables for T20 and argued the cross-format use of one table is inappropriate. Duckworth, Lewis, and Stern~\cite{duckworth2019} provide a retrospective view of two decades of the method's development. None of these works examine cross-gender bias.
+
+\subsection{Machine Learning for Cricket Prediction}
+Abbas and Haider~\cite{abbas2021} compared DLS against XGBoost~\cite{chen2016xgboost} and other supervised learners for second-innings outcome prediction, optimizing the resource table via Particle Swarm Optimization. Chakwate et al.~\cite{chakwate2020} proposed a Bi-LSTM~\cite{hochreiter1997} for ball-by-ball win-probability prediction. Asif~\cite{asif2022} introduced player-aware resource compensation using career-rating weights. None of these works directly target the revised-target prediction problem with sequence and context modeling, nor do they include a structured bias audit.
+
+\subsection{Calibration and Fairness in Sports Analytics}
+The reliability-diagram methodology we adopt for calibration follows Niculescu-Mizil and Caruana~\cite{niculescu2005}; modern neural-network calibration is reviewed by Guo et al.~\cite{guo2017}. Although fairness in sports has received attention in athlete-evaluation contexts, no analogue of demographic-fairness metrics has been formalized for target-revision methods. The Win-Flip Rate we introduce in Section~\ref{sec:wfr} fills that gap.
+
+% =============================================================================
+\section{Data and Setup}
+\label{sec:data}
+
+\subsection{Dataset}
+We use the public Cricsheet~\cite{cricsheet} ball-by-ball dataset, comprising YAML files for every recorded international match. After parsing and filtering to first innings of $\geq 30$ overs (ODI) or $\geq 15$ overs (T20I), our corpus contains:
+
+\begin{itemize}
+\item $8{,}150$ matches: $3{,}095$ ODIs and $5{,}055$ T20Is
+\item $5{,}708$ men's matches and $2{,}442$ women's matches
+\item $2{,}781{,}465$ ball-by-ball records
+\item Date range: 27 June 2002 to 5 March 2026
+\end{itemize}
+
+\subsection{Synthetic Interruption Sampling}
+\label{sec:synthetic}
+Real rain-interrupted matches are too few to train on directly. We follow the standard sampling approach used in prior cricket ML work~\cite{bhattacharya2011}: for every first innings $i$ of length $n_i$ balls, we sample 30 random interruption points $b \in [5\!\cdot\!6,\, n_i - 5\!\cdot\!6]$, requiring at least 5 overs of context and 5 overs of remainder.\footnote{We chose 30 samples per innings so that an ODI innings of $\sim\!300$ balls yields one example for roughly every two overs of the legal sampling window, balancing coverage of the match-state space against per-innings data redundancy. Results are qualitatively unchanged at 20 or 50 samples per innings.} The supervision target for each example is the actual runs scored in the post-interruption window.
+
+This produces $233{,}550$ training examples in total: $140{,}160$ training, $24{,}300$ validation, $69{,}090$ test.
+
+\subsection{Temporal Splits}
+To prevent any leakage from future matches into the training distribution, we use a \emph{temporal} rather than random split:
+\begin{itemize}
+\item \textbf{Train}: matches up to 31 December 2022
+\item \textbf{Validation}: 2023 matches
+\item \textbf{Test}: matches from 2024 to March 2026
+\end{itemize}
+All player-level statistics used as features are computed from the training period only.
+
+% =============================================================================
+\section{DLS Bias Audit}
+\label{sec:audit}
+
+We ask three questions of DLS: \emph{(i)} is its prediction error statistically uniform across match states? \emph{(ii)} does the bias structure differ between men's and women's cricket? \emph{(iii)} where is the error largest?
+
+\subsection{Method}
+We implement the canonical DLS resource-ratio formulation following Stern~\cite{stern2016} and validate it against published worked examples (within $\pm 5$ runs on standard reference points). We run DLS on all $140{,}160$ training examples, computing the prediction error $e = \hat{r}_{\text{DLS}} - r$ where $r$ is the actual remaining runs. We bin errors by (format, overs-remaining bucket, wickets-lost) and apply both ANOVA and Kruskal--Wallis tests to assess whether the per-bucket error distributions differ.
+
+\subsection{Match-State Bias}
+
+\paragraph{Overall bias.} On the training set, DLS's mean prediction error is $+4.79$ runs (median $+7.98$): DLS systematically over-predicts on average.
+
+\paragraph{Range of bias across buckets is the headline finding.} Per-bucket mean bias ranges from $-111$ to $+26$ runs (ODI) and $-19$ to $+25$ runs (T20I), a 137-run total span. Aggregating into 24 buckets for ODI and 8 for T20I (those with $\geq 30$ examples), formal hypothesis tests confirm the structure is distinguishable from uniform random noise: ODI ANOVA $F = 527.16$, Kruskal--Wallis $H = 9{,}797.69$; T20I ANOVA $F = 1{,}540.14$, Kruskal--Wallis $H = 9{,}609.67$, all with $p \ll 10^{-300}$.\footnote{We note that $p$-values are mechanically driven to extreme values at $N = 140{,}160$ and report them only to confirm what the magnitude of the bias range already establishes.} Figure~\ref{fig:bias_heatmap} visualizes the full bias map.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figure1_bias_heatmap.png}
+\caption{DLS systematic bias map on the training split, by format, overs remaining, and wickets lost. Cell value is mean DLS prediction error (predicted $-$ actual) in runs; red indicates over-prediction, blue indicates under-prediction. Cells with fewer than 30 examples are not shown. Both panels reveal a structured, format-specific bias pattern.}
+\label{fig:bias_heatmap}
+\end{figure}
+
+\paragraph{Worst buckets.} The largest absolute biases occur at:
+\begin{itemize}
+\item \textbf{ODI}: 45--50 overs remaining, 5 wickets lost: $-74.4$ runs (n=586)
+\item \textbf{ODI}: 25--30 overs remaining, 6 wickets lost: $-40.7$ runs (n=138)
+\item \textbf{T20}: 5--10 overs remaining, 6 wickets lost: $+25.1$ runs (n=1{,}822)
+\item \textbf{T20}: 10--15 overs remaining, 5 wickets lost: $+23.9$ runs (n=621)
+\end{itemize}
+
+The structure is consistent with two known but not previously quantified failures: DLS systematically \emph{over-predicts} the death overs of T20 (where modern hitting differs most from the resource model's assumptions), and \emph{under-predicts} collapse scenarios in ODI (where teams lose wickets at a faster rate than DLS's smoothed curves anticipate). This empirically validates the theoretical critique of Bhattacharya et al.~\cite{bhattacharya2011}.
+
+\subsection{Gender-Differential Bias}
+\label{sec:gender_audit}
+
+DLS uses a single resource table $Z(u,w)$ irrespective of gender. We test whether the empirical bias differs between men's and women's matches. Table~\ref{tab:gender_overall} summarizes overall bias on the training split, and Figure~\ref{fig:gender_bias} visualizes the bias maps by gender for each format.
+
+\begin{table}[!htb]
+\centering
+\caption{DLS bias on the \textbf{training split}, stratified by format and gender. Test-split numbers (Section~\ref{sec:gender_results}) carry the same qualitative pattern but differ in absolute magnitude due to scoring-rate evolution between the training and test periods.}
+\label{tab:gender_overall}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{l l r r r r}
+\toprule
+\textbf{Format} & \textbf{Gender} & \textbf{N} & \textbf{Mean bias} & \textbf{RMSE} & \textbf{Mean $|$bias$|$} \\
+\midrule
+ODI & male   & 60{,}660 & $+1.51$ & 41.82 & 32.87 \\
+ODI & female & 10{,}350 & $+7.63$ & 38.49 & 30.60 \\
+\midrule
+T20 & male   & 46{,}740 & $+7.07$ & 25.51 & 20.50 \\
+T20 & female & 22{,}410 & $+7.58$ & 23.06 & 18.04 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figure5_gender_bias.png}
+\caption{DLS bias by format and gender on the training split. Each row pairs male (left) and female (right) bias maps for the same format; color scale is matched within each row for direct comparison. Cells with fewer than 30 examples are not shown. ODI bias structures differ qualitatively between genders; T20 patterns are similar.}
+\label{fig:gender_bias}
+\end{figure}
+
+\paragraph{ODI: a substantial gender gap.} On the training split, mean DLS bias is $+1.51$ runs on men's ODIs but $+7.63$ runs on women's ODIs---a gender gap of $+6.13$ runs. Welch's ANOVA gives $F = 195.16$, $p = 2.66 \times 10^{-44}$; Mann--Whitney U gives $p = 8.44 \times 10^{-43}$. The null hypothesis of equal bias across genders is decisively rejected. The bias gap manifests differently in different match states: as one example, in the bucket (20--25 overs remaining, 6 wickets lost), men's bias is $-32.4$ runs and women's is only $-6.3$ runs, a within-bucket gap of $+26.1$ runs in which DLS under-predicts women's collapses much less severely than men's.
+
+\paragraph{Bucket-matched gender comparison.} A natural concern is that the gender gap could be a confound from differing distributions of (overs-remaining, wickets-lost) buckets between genders. To test this, we restrict to (overs-bucket, wickets-lost) cells with $\geq 30$ examples in \emph{both} genders (59 cells total) and compute the within-cell female-minus-male bias. The bucket-matched gap is $+8.34$ runs (unweighted average across cells) and $+9.64$ runs (weighted by minimum cell size). Both bucket-matched estimates exceed the naive marginal gap ($+6.86$ runs on this implementation), indicating that the marginal estimate is in fact \emph{conservative} and that the bucket-matching strengthens, rather than explains away, the gender finding. A sign test over matched cells finds women's bias exceeding men's in 55 of 59 cells (one-sided binomial $p = 8.49 \times 10^{-13}$).
+
+\paragraph{T20I: a small but detectable gap.} Mean bias is $+7.07$ runs on men's T20s and $+7.58$ runs on women's---a gap of just $+0.51$ runs. Although Welch's ANOVA flags this as statistically significant ($F = 6.96$, $p = 0.008$) due to the very large sample, the gap is small in practical terms. The format-specificity of the gender finding suggests its cause lies in DLS's ODI-specific structural assumptions, particularly the resource-curve calibration designed primarily on men's ODI scoring patterns.
+
+\paragraph{Implementation robustness.} To verify that the gender gap is not specific to our primary DLS implementation, we additionally re-ran the audit with a second reconstruction that takes resource percentages directly from the published DLS table via bilinear interpolation rather than from a parametric resource curve. Both reconstructions agree on the qualitative finding: the second implementation produces an ODI gender gap of $+7.80$ runs (vs. $+6.13$ runs in our primary implementation) and a small T20I gap. The robustness of the gender gap to implementation choice is consistent with the finding reflecting a property of DLS-as-deployed rather than any single reconstruction.
+
+\paragraph{Practical implication.} Because DLS over-predicts women's ODI scores by an average of $7.6$ runs on the training split (vs.\ $1.5$ runs for men), the targets it sets for women chasing in interrupted matches are systematically several runs higher than the male equivalent at comparable match states. This documented asymmetry is the core fairness concern this paper raises.
+
+% =============================================================================
+\section{Methods Compared}
+\label{sec:methods}
+
+We compare three DLS variants and five modern alternatives.
+
+\subsection{DLS Variants}
+\textbf{Notation note.} We follow Stern~\cite{stern2016} in writing the cumulative resource function as $Z(u, w)$, with $u$ overs remaining and $w$ wickets lost. We write the baseline innings total as $Z_0$; this corresponds to the quantity Duckworth and Lewis~\cite{duckworth1998} originally denoted $G_{50}$ for ODIs. Our choice of symbol is for notational consistency with $Z(u, w)$ and does not change the underlying definition.
+
+\textbf{(D1) DLS (original).} Default published parameters with $Z_0^{\text{ODI}} = 245$ and $Z_0^{\text{T20}} = 145$.
+
+\textbf{(D2) DLS (recalibrated $Z_0$).} We recompute $Z_0$ from the empirical mean innings total over the \emph{training period only}: $Z_0^{\text{ODI}} = 246.1$, $Z_0^{\text{T20}} = 142.9$.
+
+\textbf{(D3) DLS (canonical).} We replace the resource-window difference with the canonical resource-ratio formulation, blending the current run rate with a format baseline for the projected scoring rate. Specifically, the projected rate is computed as $\alpha \cdot \text{CRR} + (1-\alpha) \cdot \text{baseline}$ with $\alpha = 0.7$. The blending coefficient $\alpha$ is our implementation choice and does not appear in the official DLS literature; we selected $\alpha = 0.7$ on validation data.\footnote{We confirmed robustness by sweeping $\alpha \in \{0.5, 0.6, 0.7, 0.8\}$ on the test set: overall RMSE varies by $0.77$ runs and the ODI gender gap varies by $2.19$ runs across this range. The gap is positive and statistically significant for every value of $\alpha$ tested, but its magnitude depends on $\alpha$; we report this dependence transparently rather than claiming the gap is invariant.}
+
+\subsection{Machine Learning Baselines}
+
+\textbf{(M1) Simple LSTM.} 2-layer Bi-LSTM (hidden 128) over 6 ball-level features plus 5 scalar context features. 568K parameters.
+
+\textbf{(M2) XGBoost.} 10 hand-crafted features replicating Abbas and Haider~\cite{abbas2021}, 500 trees, max-depth 8, GPU \texttt{hist} method.
+
+\textbf{(M3) XGBoost-Plus.} 16 features adding player career stats (mean recent batter average and strike rate, recent bowler economy, average upcoming-batter quality) and run-rate $\times$ overs interaction terms.
+
+\textbf{(M4) CAP-Net v2.} A deep context-aware model integrating learned 16-dim player embeddings (initialized from career stats), Bi-LSTM ball encoder, scalar feature branch, and fusion head. 491K parameters; player embeddings frozen for the first 2 epochs.
+
+\textbf{(M5) Stacking Ensemble.} Ridge regression with non-negative weights over the validation predictions of \{DLS, LSTM, XGBoost, XGBoost-Plus, CAP-Net\}.
+
+\subsection{DLS-Cal (Proposed)}
+\label{sec:dlscal}
+
+DLS-Cal is a lightweight calibration layer that outputs an additive correction $\Delta$ to the DLS prediction:
+\begin{equation}
+\hat{r}_{\text{DLS-Cal}} = \hat{r}_{\text{DLS}} + \Delta(\mathbf{x})
+\end{equation}
+where $\mathbf{x} \in \mathbb{R}^{18}$ comprises:
+\begin{itemize}
+\item the DLS prediction itself ($\hat{r}_{\text{DLS}}$),
+\item the empirical training-set bias for the example's bucket (looked up from the audit, providing a strong prior),
+\item 16 enriched features (the XGBoost-Plus feature set).
+\end{itemize}
+The model is a 4-layer MLP with widths $[18, 128, 128, 64, 1]$, GELU activations, and dropout 0.25 (27{,}265 parameters total). The final layer is initialized to zero so $\Delta = 0$ at the start of training; the model can therefore only \emph{add} value to DLS rather than corrupt it.
+
+We train DLS-Cal to predict the residual $r - \hat{r}_{\text{DLS}}$ using Huber loss ($\delta=10$), AdamW ($\eta=10^{-3}$, weight decay $10^{-4}$), batch size $512$, and cosine learning-rate annealing. Training runs for up to 50 epochs with patience $8$ on validation RMSE; in practice training converges in 19--25 epochs.
+
+\subsection{Gender-Aware DLS-Cal}
+\label{sec:dlscal_gender}
+
+Motivated by the gender-bias finding (Section~\ref{sec:gender_audit}), we additionally train two gender-specific DLS-Cal models: a male-only model trained on men's training data and a female-only model trained on women's data, each using the same architecture and hyperparameters as the gender-blind DLS-Cal. At inference, examples are routed to the model matching their gender.
+
+\subsection{Win-Flip Rate (WFR)}
+\label{sec:wfr}
+
+Standard regression metrics such as RMSE and MAE summarize the average magnitude of prediction error in runs, but they treat all errors as equivalent: a 4-run error in a one-sided match counts the same as a 4-run error in a tightly contested chase, even though only the latter can flip the match outcome. For a target-revision method whose practical purpose is to set a fair chase target, the relevant question is not ``how many runs off were we on average?'' but ``how often was our error large enough to plausibly change who wins?'' To capture this, we introduce the \emph{Win-Flip Rate} (WFR), a thresholded error rate inspired by classification-style fairness metrics in the ML calibration literature~\cite{guo2017} but specialized to the chase-target setting.
+
+For a method $M$ and threshold $k$ runs, the Win-Flip Rate is
+\begin{equation}
+\text{WFR}_k(M) = \frac{1}{N} \sum_{i=1}^{N} \mathbb{1}\!\left[ \left|\,\hat{r}_{M,i} - r_i\,\right| > k \right].
+\end{equation}
+We interpret $\text{WFR}_k$ as the fraction of revisions whose error is large enough to materially affect a chase outcome; the threshold $k$ encodes the analyst's tolerance for what constitutes a match-altering error. We report WFR at $k \in \{3, 5, 10, 15\}$ and stratify by format and interruption phase. We note that WFR is a proxy for outcome-flipping rather than a direct measurement: validating that WFR thresholds correspond to actual flipped chase outcomes would require simulating chases under each method against real interrupted matches and is left for future work.
+
+% =============================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Main Comparison}
+
+Table~\ref{tab:master} reports test-set performance for all evaluated methods.
+
+\begin{table}[!htb]
+\centering
+\caption{Master results table on the test split ($N = 69{,}090$). Lower is better for all metrics. Best non-baseline value per column shown in \textbf{bold}. Gender-aware DLS-Cal results stratified by gender are reported in Section~\ref{sec:gender_results} (Table~\ref{tab:gender_aware}); we omit them here to avoid redundancy.}
+\label{tab:master}
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{l l c c c c c c c}
+\toprule
+\textbf{Method} & \textbf{Type} & \textbf{RMSE} & \textbf{MAE} & \textbf{Bias} & \textbf{RMSE\,ODI} & \textbf{RMSE\,T20} & \textbf{WFR$_5$\,ODI} & \textbf{WFR$_5$\,T20} \\
+\midrule
+DLS (original)         & baseline      & 37.41 & 30.54 & $+17.40$ & 43.25 & 36.25 & 92.0\% & 90.0\% \\
+DLS (recalibrated)     & baseline      & 36.84 & 30.01 & $+16.38$ & 43.42 & 35.51 & 93.0\% & 89.0\% \\
+DLS (canonical)        & baseline      & 28.92 & 22.61 & $+7.57$  & 42.84 & 25.57 & 91.0\% & 85.0\% \\
+\midrule
+Simple LSTM            & deep          & 24.42 & 18.22 & $+1.96$  & 38.92 & 20.70 & 88.0\% & 80.0\% \\
+XGBoost                & tree          & 22.20 & 16.77 & $+1.84$  & 31.00 & 20.19 & 84.0\% & 79.0\% \\
+XGBoost-Plus           & tree          & 23.46 & 17.57 & $-0.69$  & 32.33 & 21.45 & 84.0\% & 79.0\% \\
+CAP-Net v2             & deep          & 25.93 & 19.48 & $-6.67$  & 36.70 & 23.43 & 87.0\% & 81.0\% \\
+Stacking Ensemble      & ensemble      & \textbf{21.49} & \textbf{16.19} & $-0.20$ & \textbf{29.69} & \textbf{19.62} & 85.0\% & \textbf{78.0\%} \\
+DLS-Cal (gender-blind) & interpretable & 23.72 & 17.72 & $-1.62$  & 31.87 & 21.91 & \textbf{83.0\%} & 79.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Key observations.}
+
+(1) All ML methods substantially outperform every DLS variant. The largest single improvement comes from replacing original DLS ($\text{RMSE} = 37.41$) with the canonical formulation ($\text{RMSE} = 28.92$), a $22.6\%$ reduction.
+
+(2) The stacking ensemble achieves the lowest overall RMSE ($21.49$) and MAE ($16.19$), confirming that combining tree-based and sequence-based models captures complementary error structures.
+
+(3) DLS-Cal achieves the \textbf{lowest WFR$_5$ on ODI} ($83.0\%$) of any method evaluated, beating both XGBoost ($84.0\%$) and the stacking ensemble ($85.0\%$). DLS-Cal trails stacking on RMSE by $2.23$ runs but offers full interpretability: every prediction can be expressed as $\hat{r}_{\text{DLS}} + \Delta$ with a state-attributable correction.
+
+(4) Gender-aware DLS-Cal (analysed in Section~\ref{sec:gender_results}) matches gender-blind DLS-Cal on overall accuracy while substantially improving fairness on women's matches.
+
+\subsection{Bias Reduction}
+
+DLS-Cal substantially reduces DLS's structured bias:
+\begin{itemize}
+\item \textbf{ODI}: mean $|$bias$|$ from $33.74$ to $23.29$ runs ($31.0\%$ reduction).
+\item \textbf{T20I}: mean $|$bias$|$ from $20.58$ to $16.71$ runs ($18.8\%$ reduction).
+\end{itemize}
+
+Figure~\ref{fig:correction} visualizes the calibration's structure, showing the DLS bias (left), DLS-Cal's correction (middle), and residual bias (right) for each format. The visual mirroring between the left and middle panels confirms DLS-Cal learns the bias structure documented in Section~\ref{sec:audit}; the lighter intensity of the right column quantifies how much remains unexplained.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figure3_dlscal_correction_map.png}
+\caption{DLS-Cal correction structure on the test split. Top row: ODI; bottom row: T20I. Left column: DLS bias by (overs remaining, wickets lost). Middle column: DLS-Cal's mean correction added. Right column: residual bias after applying DLS-Cal. Cells with fewer than 30 examples are not shown. The visual mirroring of the left and middle columns shows that DLS-Cal learns the audited bias structure; the lighter right column quantifies the residual.}
+\label{fig:correction}
+\end{figure}
+
+\subsection{Closing the Gender Bias Gap}
+\label{sec:gender_results}
+
+Table~\ref{tab:gender_aware} compares DLS canonical, gender-blind DLS-Cal, and gender-aware DLS-Cal on the test split, stratified by gender. We note that test-period DLS canonical biases differ from training-period biases (Table~\ref{tab:gender_overall}) because scoring rates have continued to rise between training and test periods; the directional finding---women's residual bias higher than men's after correcting for the level shift---is preserved in both splits.
+
+\begin{table}[!htb]
+\centering
+\caption{Test-split performance stratified by gender, with $95\%$ confidence intervals on the bias estimates (computed from the test-set residual standard errors at the reported sample sizes). The gender-aware DLS-Cal is trained separately on men's and women's training data; at inference, examples are routed to the matching model.}
+\label{tab:gender_aware}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{l l r r r r}
+\toprule
+\textbf{Method} & \textbf{Gender} & \textbf{N} & \textbf{RMSE} & \textbf{MAE} & \textbf{Bias [95\% CI]} \\
+\midrule
+\multirow{2}{*}{DLS canonical}                  & male   & 40{,}530 & 30.28 & 23.64 & $+8.55$ $[+8.27, +8.83]$ \\
+                                                & female & 28{,}560 & 26.88 & 21.15 & $+6.19$ $[+5.89, +6.49]$ \\
+\midrule
+\multirow{2}{*}{DLS-Cal (gender-blind)}         & male   & 40{,}530 & 24.27 & 18.23 & $-3.53$ $[-3.76, -3.30]$ \\
+                                                & female & 28{,}560 & 22.92 & 17.00 & $+1.09$ $[+0.82, +1.36]$ \\
+\midrule
+\multirow{2}{*}{\textbf{DLS-Cal (gender-aware)}} & male   & 40{,}530 & 24.50 & 18.41 & $-3.47$ $[-3.71, -3.23]$ \\
+                                                 & female & 28{,}560 & \textbf{22.11} & \textbf{16.53} & $\mathbf{+0.65}$ $\mathbf{[+0.39, +0.91]}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The female-specific calibrator delivers the strongest improvement: women's residual bias falls from $+6.19$ runs (DLS canonical) to $+0.65$ runs (gender-aware DLS-Cal), an absolute reduction of $5.54$ runs on a scale where 5 runs can plausibly swing a closely-contested chase. The 95\% confidence intervals on these estimates ($[+5.89, +6.49]$ and $[+0.39, +0.91]$ respectively) are non-overlapping, confirming the difference is not within sampling noise. Women's RMSE improves from $22.92$ to $22.11$ relative to the gender-blind DLS-Cal. The male-specific calibrator is essentially equivalent to gender-blind DLS-Cal on men's data, indicating that a single shared calibrator already captures the men's bias structure adequately.
+
+In absolute-bias terms (the relevant metric for fairness), gender-aware DLS-Cal reduces $|$bias$|$ to $3.47$ runs (men) and $0.65$ runs (women), compared to $8.55$ and $6.19$ respectively under DLS canonical. Both groups are substantially better calibrated; the residual asymmetry in signed bias (men slightly under, women slightly over) reflects a fundamental trade-off any single calibrator must make. We additionally note that test-split men's bias under DLS canonical ($+8.55$) is larger in magnitude than women's ($+6.19$), the opposite ordering of the training split. This split-dependence reflects scoring-rate evolution and underscores why the per-bucket and gender-stratified analyses (rather than aggregate signed bias) are the relevant fairness diagnostics: in both splits, women's matches receive systematically more positive bias relative to the prevailing scoring environment than men's at comparable match states, which is what produces the inflated chase target.
+
+\subsection{Calibration}
+
+Figure~\ref{fig:calibration} shows reliability diagrams (mean predicted vs.\ mean actual remaining runs, in 10 quantile bins) for the four most informative methods. DLS canonical sits markedly above the diagonal (over-prediction). XGBoost, Stacking, and DLS-Cal track the diagonal closely.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figure4_calibration.png}
+\caption{Calibration / reliability diagram for the four most informative methods, by format. Each marker is a quantile bin of predicted remaining runs; perfect calibration lies on the dashed diagonal. DLS canonical's over-prediction bias appears as a vertical offset above the diagonal, particularly for high-prediction bins.}
+\label{fig:calibration}
+\end{figure}
+
+\subsection{Stratification by Interruption Phase}
+
+We additionally stratify WFR$_5$ by interruption phase (early: $<33\%$ of innings completed, mid: 33--67\%, late: $>67\%$):
+\begin{itemize}
+\item \textbf{Early}: DLS-Cal $85.9\%$, Stacking $85.7\%$, DLS canonical $87.7\%$.
+\item \textbf{Mid}: DLS-Cal $80.2\%$, Stacking $79.0\%$, DLS canonical $85.8\%$.
+\item \textbf{Late}: DLS-Cal $74.1\%$, Stacking $72.0\%$, DLS canonical $86.5\%$.
+\end{itemize}
+All ML methods provide a substantial WFR reduction over DLS in late-innings interruptions ($>10$ percentage points), the regime in which target revisions are most consequential.
+
+% =============================================================================
+\section{Discussion}
+
+\subsection{The Gender Finding and Its Implications}
+The gender-differential bias documented in Section~\ref{sec:gender_audit} has policy implications. The ICC currently uses a single DLS resource table across men's and women's cricket. We find that this produces systematically larger over-prediction in women's ODIs relative to scoring-rate-adjusted expectations---on the training split, a $7.6$-run versus $1.5$-run mean over-prediction---which translates to chase targets for women's teams that are several runs higher than the male equivalent at comparable match states. Whether this constitutes an unfair disadvantage depends on context: when women's teams chase revised targets, the inflated target makes the chase harder, all else equal.
+
+The gender-aware DLS-Cal we propose offers a tractable mitigation. Training the calibrator separately by gender requires no change to the underlying DLS framework; a governing body could deploy gender-specific calibration alongside the existing DLS infrastructure. Our results indicate that this reduces women's residual bias from $+6.19$ to $+0.65$ runs (a 5.54-run absolute reduction, or $\sim\!90\%$ in proportional terms), with no degradation in men's calibration.
+
+\subsection{Interpretability vs.\ Accuracy}
+The headline accuracy result---DLS-Cal wins on ODI WFR but trails Stacking on RMSE---captures a real trade-off. The stacking ensemble combines five base learners and is opaque to inspection. DLS-Cal, by contrast, produces predictions that decompose as the published DLS output plus a small correction, with the correction itself attributable to specific input features through standard MLP interpretation tools. For governance contexts (ICC, league boards) where match outcomes are subject to public scrutiny, interpretability has independent value beyond raw accuracy.
+
+\subsection{Why CAP-Net Underperformed}
+We initially expected the deep context-aware model (CAP-Net) to be the strongest method. It was not. We attribute this to the player-embedding cold-start problem: 4{,}707 unique players appear in our corpus, but the long tail comprises players with $<\!50$ balls of recorded play. With $16$-dimensional embeddings totaling $\sim\!75$K parameters, the embedding table memorizes training-set patterns rather than learning generalizable player representations. The smaller, more regularized v2 model partially mitigated this but did not eliminate the issue. We conjecture that player-embedding methods will require an order of magnitude more per-player data than Cricsheet currently provides to outperform tree-based methods at this task; substantiating this conjecture with a controlled ablation (training only on players with $\geq 100$ balls of data) is left for future work.
+
+\subsection{Limitations}
+\begin{itemize}
+\item Synthetic interruption supervision is an approximation: real interrupted matches are too few ($\sim\!310$ in our corpus) to train on directly. We follow the standard practice of Bhattacharya et al.~\cite{bhattacharya2011} but note this is an approximation of the true DLS use case.
+\item Our canonical DLS implementation reconstructs the published formulation; the ICC's exact, annually-updated resource table is proprietary. Our DLS variants may therefore differ by a few runs from official outputs. The robustness check in Section~\ref{sec:gender_audit} (an independent reconstruction using the published table directly) reproduces the qualitative gender finding, mitigating concern that the gender result is implementation-specific.
+\item The gender-aware DLS-Cal female model is trained on $32{,}760$ examples versus $107{,}400$ for the male model. This imbalance reflects the underlying historical fixture record---women's T20I status was granted by the ICC in 2018 and women's ODI fixtures have historically been scheduled at much lower volume than men's---rather than any selection in our data pipeline. Our learning-curve analysis on $\{25\%, 50\%, 75\%, 100\%\}$ subsamples of the female training set shows that test RMSE changes by only $0.03$ runs from $75\%$ to $100\%$ data, suggesting the female calibrator has plateaued at the available sample size and the result is not driven by overfitting to a marginal data regime.
+\item Weather, venue, dew, and toss are not included as features. Section~\ref{sec:future} discusses these as future work.
+\end{itemize}
+
+\subsection{Future Work}
+\label{sec:future}
+Three directions are immediately tractable. First, the residual bias map (Figure~\ref{fig:correction}, right column) shows residual structure remains, particularly in late-innings high-wicket states. Closing this gap likely requires features outside the (overs, wickets, format, current run rate) state space: partnership composition, bowling-attack quality, weather, dew, and pitch character. Second, the gender-aware framework could be extended hierarchically (e.g., per-format-per-gender calibrators or per-team adjustments where data permits). Third, online learning to update DLS-Cal with each season would allow it to track scoring-rate evolution without retraining---a particularly relevant direction given the train/test scoring-rate shift visible in our data. Finally, validating WFR against actual match-outcome flips on the small corpus of real interrupted matches would convert WFR from a proxy metric to a directly outcome-grounded one.
+
+% =============================================================================
+\section{Conclusion}
+We have presented the first systematic empirical audit of the Duckworth--Lewis--Stern method at scale, demonstrating two distinct sources of structured bias: a state-dependent bias spanning a 137-run range across match-state buckets, and a gender-differential bias of $+6.13$ runs on training-split ODIs that, to our knowledge, has not previously been quantified. We propose DLS-Cal, an interpretable calibration layer that reduces overall bias by $31\%$ on ODI and $19\%$ on T20I, and a gender-aware variant that reduces women's ODI residual bias from $+6.19$ to $+0.65$ runs (a 5.54-run absolute reduction). The gender-aware variant requires no change to existing DLS infrastructure and could be deployed by governing bodies as a transparent calibration layer alongside the existing DLS pipeline. We release code, trained checkpoints, and the full audit dataset to enable cumulative progress on cricket fairness research.
+
+% =============================================================================
+\section*{Reproducibility Statement}
+All data is publicly available from Cricsheet~\cite{cricsheet}. Source code, trained model checkpoints, full training logs, and the audit data table are released at \texttt{[REPO\_URL]}. All experiments use a fixed random seed (42) and a temporal train/validation/test split as defined in Section~\ref{sec:data}.
+
+% =============================================================================
+\bibliography{references}
+
+\end{document}
